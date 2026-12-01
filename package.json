@@ -1,0 +1,39 @@
+{
+  "bin": {
+    "tenon": "./src/bin.ts"
+  },
+  "dependencies": {},
+  "description": "Zero-dependency, instance-scoped part runtime: slots, hot-swappable parts, typed dispatch, trust-gated layers, lockfile + mechanic CLI.",
+  "keywords": ["tenon", "slots", "parts", "runtime", "hot-swap", "mcp", "orkestrate"],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "bun": ">=1.4",
+    "node": ">=22"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/orkestrate-dot-space/tenon.git"
+  },
+  "homepage": "https://github.com/orkestrate-dot-space/tenon#readme",
+  "bugs": {
+    "url": "https://github.com/orkestrate-dot-space/tenon/issues"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": ["src", "README.md", "LICENSE"],
+  "license": "MIT",
+  "name": "@orkestrate/tenon",
+  "scripts": {
+    "build": "bun build ./src/index.ts ./src/bin.ts --outdir ./dist --target bun",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "type": "module",
+  "version": "0.1.0",
+  "devDependencies": {
+    "@types/bun": "^1.4.5"
+  }
+}
