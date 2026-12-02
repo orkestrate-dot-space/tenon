@@ -3,6 +3,7 @@ import type { Disposer, DispatchMode, DispatchOpts, EffectFn, ScopePolicy, Tenon
 
 export { SuspendSignal, TenonError };
 export type ResolveFn = (slotId: string, ctx: CtxImpl) => unknown;
+export type ResolveAllFn = (slotId: string, ctx: CtxImpl) => unknown[];
 export type DispatchFn = (slotId: string, mode: DispatchMode, input: unknown, opts: DispatchOpts) => Promise<unknown>;
 
 function prefixHit(pat: string, slotId: string): boolean {
@@ -97,6 +98,7 @@ export class CtxImpl implements TenonContext {
   realmLabel?: string;
   private baseResolve: ResolveFn;
   private baseFp: (slotId: string) => string;
+  private baseResolveAll?: ResolveAllFn;
   private static realmSeq = 0;
   private static realmEpoch = 0;
   constructor(
@@ -106,11 +108,17 @@ export class CtxImpl implements TenonContext {
     public secretMap: Record<string, string> = {},
     public dispatchFn?: DispatchFn,
     private parent?: CtxImpl,
+    public resolveAll?: ResolveAllFn,
   ) {
     this.baseResolve = resolve;
     this.baseFp = fingerprintOf;
+    this.baseResolveAll = resolveAll;
     const self = this;
     this.resolve = ((slotId: string, ctx: CtxImpl) => self.baseResolve(slotId, ctx)) as ResolveFn;
+    this.resolveAll = ((slotId: string, ctx: CtxImpl): unknown[] => {
+      if (self.baseResolveAll) return self.baseResolveAll(slotId, ctx);
+      return [self.baseResolve(slotId, ctx)];
+    }) as ResolveAllFn;
     this.fingerprintOf = ((slotId: string): string => {
       checkAccess(self.policy, slotId);
       let cur: CtxImpl | undefined = self;
@@ -168,6 +176,38 @@ export class CtxImpl implements TenonContext {
     this.fingerprints.set(slotId, this.fingerprintOf(slotId));
     return this.baseResolve(slotId, this) as T;
   }
+  useAll<T = unknown>(slotId: string): T[] {
+    if (this.disposedFlag) throw new TenonError("E_DISPOSED", "context disposed");
+    checkAccess(this.policy, slotId);
+    this.usedSlots.add(slotId);
+    this.fingerprints.set(slotId, this.fingerprintOf(slotId));
+    const out: unknown[] = [];
+    const seen = new Set<unknown>();
+    let cur: CtxImpl | undefined = this;
+    while (cur) {
+      const hit = cur.localProviders.get(slotId);
+      if (hit && !seen.has(hit.api)) {
+        seen.add(hit.api);
+        out.push(hit.api);
+      }
+      cur = cur.parent;
+    }
+    let rest: unknown[] = [];
+    try {
+      rest = this.resolveAll!(slotId, this);
+    } catch (err) {
+      if (out.length === 0) throw err;
+      if (!(err instanceof TenonError) || (err as TenonError).code !== "E_NO_SLOT") throw err;
+      rest = [];
+    }
+    for (const api of rest ?? []) {
+      if (!seen.has(api)) {
+        seen.add(api);
+        out.push(api);
+      }
+    }
+    return out as T[];
+  }
   provide<T = unknown>(slotId: string, api: T): Disposer {
     if (this.disposedFlag) throw new TenonError("E_DISPOSED", "context disposed");
     checkAccess(this.policy, slotId);
@@ -190,7 +230,7 @@ export class CtxImpl implements TenonContext {
   isolate(slotId: string, label?: string): TenonContext {
     if (this.disposedFlag) throw new TenonError("E_DISPOSED", "context disposed");
     checkAccess(this.policy, slotId);
-    const child = new CtxImpl(this.baseResolve, this.baseFp, this.policy ? { ...this.policy } : undefined, this.secretMap, this.dispatchFn, this);
+    const child = new CtxImpl(this.baseResolve, this.baseFp, this.policy ? { ...this.policy } : undefined, this.secretMap, this.dispatchFn, this, this.resolveAll);
     child.isolatedSlots.add(slotId);
     child.realmId = ++CtxImpl.realmSeq;
     child.realmLabel = label;
@@ -203,7 +243,7 @@ export class CtxImpl implements TenonContext {
       allow: policy.allow ?? this.policy?.allow,
       deny: [...(this.policy?.deny ?? []), ...(policy.deny ?? [])],
     };
-    return new CtxImpl(this.baseResolve, this.baseFp, merged, this.secretMap, this.dispatchFn, this);
+    return new CtxImpl(this.baseResolve, this.baseFp, merged, this.secretMap, this.dispatchFn, this, this.resolveAll);
   }
   suspend(reason: string, meta?: unknown): never { throw new SuspendSignal(reason, meta); }
   async dispatch(slotId: string, mode: DispatchMode = "emit", input?: unknown, opts: DispatchOpts = {}): Promise<unknown> {

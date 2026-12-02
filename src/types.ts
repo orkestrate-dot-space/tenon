@@ -2,8 +2,10 @@ export type SlotKind = "internal" | "action";
 export type FiberState = "PENDING" | "LOADING" | "ACTIVE" | "UNLOADING" | "DISPOSED";
 export type DispatchMode = "emit" | "serial" | "waterfall" | "parallel";
 export interface ScopePolicy { allow?: string[]; deny?: string[] }
+export type SlotCardinality = "single" | "multi";
 export interface SlotDef<TApi = unknown> {
   id: string; version: string; kind?: SlotKind;
+  cardinality?: SlotCardinality;
   verify?: (api: unknown) => void | Promise<void>;
 }
 export type UndoFn = () => void | Promise<void>;
@@ -13,6 +15,7 @@ export interface DispatchOpts { timeoutMs?: number; signal?: AbortSignal }
 export interface TenonContext {
   effect(fn: EffectFn): Disposer;
   use<T = unknown>(slotId: string): T;
+  useAll<T = unknown>(slotId: string): T[];
   provide<T = unknown>(slotId: string, api: T): Disposer;
   isolate(slotId: string, label?: string): TenonContext;
   scope(policy: ScopePolicy): TenonContext;

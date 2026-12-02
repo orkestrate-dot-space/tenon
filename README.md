@@ -87,6 +87,34 @@ rt.ejectPart("adder", "./parts/adder.ts"); // then edit the file
 //   app swap adder --with ./parts/adder.ts --yes
 ```
 
+## Multi-provider slots
+
+```ts
+defineSlot({ id: "transform", version: "1.0.0", cardinality: "multi" });
+```
+
+`SlotDef.cardinality` (`src/types.ts`) is `"single"` (default) or `"multi"`.
+Multi slots hold one part per provider; `dispatch` fans out to every provider
+in the slot (`emit`/`serial`/`waterfall`/`parallel` in `src/parts.ts`).
+
+```ts
+// src/parts.ts — TenonRuntime
+useAll<T = unknown>(slotId: string): T[];
+// src/context.ts — CtxImpl (TenonContext in src/types.ts)
+useAll<T = unknown>(slotId: string): T[];
+```
+
+`rt.useAll<T>(slot)` returns every live part API in the slot
+(`e.next?.api ?? e.api`); `ctx.useAll<T>(slot)` merges realm-local
+`provide()`s with `resolveAll` and dedupes by identity. `use<T>(slot)` still
+returns the primary provider only.
+
+Sibling-preserving updates: on a `"multi"` slot `swapPart(newDef)` adds via
+`addPart` instead of replacing the primary; on a `"single"` slot it replaces
+the primary and leaves other same-slot entries intact. `removePart(id)`
+disposes the entry and, when the removed part was the primary, falls back to a
+remaining same-slot sibling (or clears `slotProvider` when none is left).
+
 ## Polyglot stdio parts
 
 ```ts
@@ -161,7 +189,8 @@ AppDef (slots + parts)
 
 ## Built with Tenon
 
-[@orkestrate/codemode](https://github.com/orkestrate-dot-space/codemode) — the single-`execute`-tool MCP sandbox — is built on Tenon.
+- [@orkestrate/codemode](https://github.com/orkestrate-dot-space/codemode) — the single-`execute`-tool MCP sandbox — 6 standalone-ejectable slots.
+- [@orkestrate/agents](https://github.com/orkestrate-dot-space/agents) — pure ACP v1 + OpenTunnel multi-agent router — 6 slots including multi-provider `agents.discovery`, `agents.transport`, `agents.policy`.
 
 ## License
 

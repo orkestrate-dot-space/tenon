@@ -692,3 +692,130 @@ describe("serve mechanic verbs", () => {
     }
   }, 20000);
 });
+
+describe("multi-provider slots", () => {
+  test("cardinality multi: 3 providers in order via rt.useAll and ctx.useAll", async () => {
+    const rt = await createRuntime(defineApp({
+      name: "multi-order",
+      slots: [defineSlot({ id: "m", version: "1.0.0", cardinality: "multi" })],
+      parts: [
+        definePart({ id: "p1", slot: "m", version: "1.0.0", slotVersion: "1.0.0", kind: "internal", create: () => ({ v: 1 }) }),
+        definePart({ id: "p2", slot: "m", version: "1.0.0", slotVersion: "1.0.0", kind: "internal", create: () => ({ v: 2 }) }),
+        definePart({ id: "p3", slot: "m", version: "1.0.0", slotVersion: "1.0.0", kind: "internal", create: () => ({ v: 3 }) }),
+      ],
+    }));
+    const all = rt.useAll<{ v: number }>("m");
+    expect(all.map((x) => x.v)).toEqual([1, 2, 3]);
+    const ctx = rt.context();
+    const call = ctx.useAll<{ v: number }>("m");
+    expect(call.map((x) => x.v)).toEqual([1, 2, 3]);
+    expect(() => rt.useAll("nope")).toThrow();
+    await ctx.dispose();
+  });
+
+  test("swap by id replaces only that provider; replaces[] swaps target", async () => {
+    const rt = await createRuntime(defineApp({
+      name: "multi-swap",
+      slots: [defineSlot({ id: "m", version: "1.0.0", cardinality: "multi" })],
+      parts: [
+        definePart({ id: "p1", slot: "m", version: "1.0.0", slotVersion: "1.0.0", kind: "internal", create: () => ({ v: 1 }) }),
+        definePart({ id: "p2", slot: "m", version: "1.0.0", slotVersion: "1.0.0", kind: "internal", create: () => ({ v: 2 }) }),
+        definePart({ id: "p3", slot: "m", version: "1.0.0", slotVersion: "1.0.0", kind: "internal", create: () => ({ v: 3 }) }),
+      ],
+    }));
+    const before = rt.useAll<{ v: number }>("m");
+    const r = await rt.swapPart(definePart({
+      id: "p2", slot: "m", version: "1.0.1", slotVersion: "1.0.0", kind: "internal", create: () => ({ v: 22 }),
+    }));
+    expect(r.ok).toBe(true);
+    const after = rt.useAll<{ v: number }>("m");
+    expect(after.map((x) => x.v)).toEqual([1, 22, 3]);
+    expect(after[0]).toBe(before[0]);
+    expect(after[2]).toBe(before[2]);
+    expect(after[1]).not.toBe(before[1]);
+    // replaces path: new id replaces p3
+    const r2 = await rt.swapPart(definePart({
+      id: "p3b", slot: "m", version: "1.0.0", slotVersion: "1.0.0", kind: "internal",
+      replaces: ["p3"], create: () => ({ v: 33 }),
+    }));
+    expect(r2.ok).toBe(true);
+    const after2 = rt.useAll<{ v: number }>("m");
+    expect(after2.map((x) => x.v)).toEqual([1, 22, 33]);
+    expect(after2[0]).toBe(after[0]);
+    expect(after2[1]).toBe(after[1]);
+    expect(rt.parts.has("p3")).toBe(false);
+    expect(rt.parts.has("p3b")).toBe(true);
+  });
+
+  test("swapPart with brand-new id on multi adds alongside siblings", async () => {
+    const rt = await createRuntime(defineApp({
+      name: "multi-add",
+      slots: [defineSlot({ id: "m", version: "1.0.0", cardinality: "multi" })],
+      parts: [
+        definePart({ id: "p1", slot: "m", version: "1.0.0", slotVersion: "1.0.0", kind: "internal", create: () => ({ v: 1 }) }),
+        definePart({ id: "p2", slot: "m", version: "1.0.0", slotVersion: "1.0.0", kind: "internal", create: () => ({ v: 2 }) }),
+      ],
+    }));
+    const before = rt.useAll<{ v: number }>("m");
+    const r = await rt.swapPart(definePart({
+      id: "p3", slot: "m", version: "1.0.0", slotVersion: "1.0.0", kind: "internal", create: () => ({ v: 3 }),
+    }));
+    expect(r.ok).toBe(true);
+    const after = rt.useAll<{ v: number }>("m");
+    expect(after.map((x) => x.v)).toEqual([1, 2, 3]);
+    expect(after[0]).toBe(before[0]);
+    expect(after[1]).toBe(before[1]);
+    expect(rt.parts.has("p1")).toBe(true);
+    expect(rt.parts.has("p2")).toBe(true);
+    expect(rt.parts.has("p3")).toBe(true);
+  });
+
+  test("removePart on multi falls back slotProvider to remaining sibling", async () => {
+    const rt = await createRuntime(defineApp({
+      name: "multi-remove",
+      slots: [defineSlot({ id: "m", version: "1.0.0", cardinality: "multi" })],
+      parts: [
+        definePart({ id: "p1", slot: "m", version: "1.0.0", slotVersion: "1.0.0", kind: "internal", create: () => ({ v: 1 }) }),
+        definePart({ id: "p2", slot: "m", version: "1.0.0", slotVersion: "1.0.0", kind: "internal", create: () => ({ v: 2 }) }),
+        definePart({ id: "p3", slot: "m", version: "1.0.0", slotVersion: "1.0.0", kind: "internal", create: () => ({ v: 3 }) }),
+      ],
+    }));
+    // last mounted is primary
+    expect(rt.use<{ v: number }>("m").v).toBe(3);
+    await rt.removePart("p3");
+    expect(rt.use<{ v: number }>("m").v).toBe(2);
+    expect(rt.useAll<{ v: number }>("m").map((x) => x.v)).toEqual([1, 2]);
+    await rt.removePart("p2");
+    expect(rt.use<{ v: number }>("m").v).toBe(1);
+    expect(rt.useAll<{ v: number }>("m").map((x) => x.v)).toEqual([1]);
+    await rt.removePart("p1");
+    expect(() => rt.use("m")).toThrow();
+    expect(rt.useAll("m")).toEqual([]);
+  });
+
+  test("ctx.useAll tracks dependents for reload", async () => {
+    let loads = 0;
+    const rt = await createRuntime(defineApp({
+      name: "multi-dep",
+      slots: [
+        defineSlot({ id: "m", version: "1.0.0", cardinality: "multi" }),
+        defineSlot({ id: "c", version: "1.0.0" }),
+      ],
+      parts: [
+        definePart({ id: "p1", slot: "m", version: "1.0.0", slotVersion: "1.0.0", kind: "internal", create: () => ({ v: 1 }) }),
+        definePart({ id: "p2", slot: "m", version: "1.0.0", slotVersion: "1.0.0", kind: "internal", create: () => ({ v: 2 }) }),
+        definePart({
+          id: "consumer", slot: "c", version: "1.0.0", slotVersion: "1.0.0", kind: "internal",
+          create: (ctx) => { loads++; ctx.useAll("m"); return { v: 0 }; },
+        }),
+      ],
+    }));
+    expect(loads).toBe(1);
+    const r = await rt.swapPart(definePart({
+      id: "p1", slot: "m", version: "1.0.1", slotVersion: "1.0.0", kind: "internal", create: () => ({ v: 11 }),
+    }));
+    expect(r.ok).toBe(true);
+    expect(loads).toBe(2);
+    expect(rt.useAll<{ v: number }>("m").map((x) => x.v)).toEqual([11, 2]);
+  });
+});

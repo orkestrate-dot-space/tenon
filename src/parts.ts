@@ -5,7 +5,7 @@ import { CtxImpl, scanSecretLiterals } from "./context.ts";
 import { satisfiesCaret } from "./slots.ts";
 import { spawnStdio } from "./stdio.ts";
 import { SuspendSignal, TenonError } from "./types.ts";
-import type { AppDef, Diagnostic, DispatchMode, DispatchOpts, FiberState, PartDef, ScopePolicy, TenonContext } from "./types.ts";
+import type { AppDef, Diagnostic, DispatchMode, DispatchOpts, FiberState, PartDef, ScopePolicy, SlotCardinality, TenonContext } from "./types.ts";
 
 export function definePart<TApi = unknown>(def: PartDef<TApi>): PartDef<TApi> {
   if (!def.id || !def.slot || !def.version || !def.slotVersion) throw new TenonError("E_PART", "part needs id/slot/version/slotVersion");
@@ -32,7 +32,7 @@ function toCallable(api: unknown): ((input: unknown) => unknown) | null {
 export interface RuntimeOpts { secrets?: Record<string, string>; policy?: ScopePolicy }
 
 export class TenonRuntime {
-  slots = new Map<string, { version: string; verify?: (api: unknown) => void | Promise<void> }>();
+  slots = new Map<string, { version: string; verify?: (api: unknown) => void | Promise<void>; cardinality: SlotCardinality }>();
   parts = new Map<string, Entry>();
   slotProvider = new Map<string, string>();
   slotEpoch = new Map<string, number>();
@@ -44,7 +44,7 @@ export class TenonRuntime {
   constructor(private app: AppDef, opts: RuntimeOpts = {}) {
     this.secrets = opts.secrets ?? {};
     this.policy = opts.policy;
-    for (const s of app.slots) this.slots.set(s.id, { version: s.version, verify: s.verify });
+    for (const s of app.slots) this.slots.set(s.id, { version: s.version, verify: s.verify, cardinality: s.cardinality ?? "single" });
   }
   context(): TenonContext {
     return this.mkCtx();
@@ -75,6 +75,14 @@ export class TenonRuntime {
     const e = this.parts.get(pid)!;
     return (e.next?.api ?? e.api) as T;
   }
+  useAll<T = unknown>(slotId: string): T[] {
+    if (!this.slots.has(slotId)) throw new TenonError("E_NO_SLOT", `no provider for ${slotId}`, { slotId });
+    const out: unknown[] = [];
+    for (const e of this.parts.values()) {
+      if (e.def.slot === slotId) out.push(e.next?.api ?? e.api);
+    }
+    return out as T[];
+  }
   private resolve = (slotId: string, ctx: CtxImpl): unknown => {
     const pid = this.slotProvider.get(slotId);
     if (!pid) throw new TenonError("E_NO_SLOT", `no provider for ${slotId}`, { slotId });
@@ -87,13 +95,27 @@ export class TenonRuntime {
     this.dependents.set(slotId, set);
     return e.next?.api ?? e.api;
   };
+  private resolveAll = (slotId: string, ctx: CtxImpl): unknown[] => {
+    if (!this.slots.has(slotId)) throw new TenonError("E_NO_SLOT", `no provider for ${slotId}`, { slotId });
+    const fp = this.fingerprintOf(slotId);
+    ctx.fingerprints.set(slotId, fp);
+    const set = this.dependents.get(slotId) ?? new Set<string>();
+    const owner = this.ownerOf(ctx);
+    if (owner) set.add(owner);
+    this.dependents.set(slotId, set);
+    const out: unknown[] = [];
+    for (const e of this.parts.values()) {
+      if (e.def.slot === slotId) out.push(e.next?.api ?? e.api);
+    }
+    return out;
+  };
   private ownerOf(ctx: CtxImpl): string | undefined {
     for (const [id, e] of this.parts) if (e.ctx === ctx) return id;
     for (const [id, e] of this.parts) if (e.next?.ctx === ctx) return id;
     return undefined;
   }
   private mkCtx(): CtxImpl {
-    return new CtxImpl(this.resolve, this.fingerprintOf, this.policy, this.secrets, (s, m, i, o) => this.dispatch(s, m, i, o));
+    return new CtxImpl(this.resolve, this.fingerprintOf, this.policy, this.secrets, (s, m, i, o) => this.dispatch(s, m, i, o), undefined, this.resolveAll);
   }
   private instantiate(def: PartDef, api: unknown, ctx: CtxImpl): Entry {
     const e: Entry = { def, api, ctx, state: "ACTIVE", active: 0 };
@@ -172,7 +194,14 @@ export class TenonRuntime {
     await e.ctx.dispose();
     e.state = "DISPOSED";
     this.parts.delete(id);
-    if (this.slotProvider.get(e.def.slot) === id) this.slotProvider.delete(e.def.slot);
+    if (this.slotProvider.get(e.def.slot) === id) {
+      let fallback: string | undefined;
+      for (const [pid, ent] of this.parts) {
+        if (ent.def.slot === e.def.slot) fallback = pid;
+      }
+      if (fallback) this.slotProvider.set(e.def.slot, fallback);
+      else this.slotProvider.delete(e.def.slot);
+    }
   }
   async swapPart(newDef: PartDef, opts?: { drainTimeoutMs?: number }): Promise<{ ok: boolean; diagnostic?: Diagnostic }> {
     const key = newDef.slot;
@@ -192,7 +221,29 @@ export class TenonRuntime {
     }
   }
   private async swapPartInner(newDef: PartDef, opts?: { drainTimeoutMs?: number }): Promise<{ ok: boolean; diagnostic?: Diagnostic }> {
-    const oldId = this.parts.has(newDef.id) ? newDef.id : this.slotProvider.get(newDef.slot);
+    if (this.parts.has(newDef.id)) {
+      return this.swapExisting(newDef.id, newDef, opts);
+    }
+    if (newDef.replaces?.length) {
+      const found = newDef.replaces.find((id) => this.parts.has(id));
+      if (found) return this.swapExisting(found, newDef, opts);
+    }
+    const cardinality = this.slots.get(newDef.slot)?.cardinality ?? "single";
+    if (cardinality === "multi") {
+      try {
+        await this.addPart(newDef);
+      } catch (err) {
+        const d: Diagnostic = {
+          code: err instanceof TenonError ? err.code : "E_SWAP_VERIFY",
+          message: err instanceof Error ? err.message : String(err),
+          partId: newDef.id, slotId: newDef.slot,
+        };
+        this.diagnostics.push(d);
+        return { ok: false, diagnostic: d };
+      }
+      return { ok: true };
+    }
+    const oldId = this.slotProvider.get(newDef.slot);
     if (!oldId) {
       try {
         await this.addPart(newDef);
@@ -207,6 +258,9 @@ export class TenonRuntime {
       }
       return { ok: true };
     }
+    return this.swapExisting(oldId, newDef, opts);
+  }
+  private async swapExisting(oldId: string, newDef: PartDef, opts?: { drainTimeoutMs?: number }): Promise<{ ok: boolean; diagnostic?: Diagnostic }> {
     const old = this.parts.get(oldId)!;
     let api: unknown; let ctx: CtxImpl;
     try {
@@ -250,10 +304,26 @@ export class TenonRuntime {
     }
     await old.ctx.dispose().catch(() => {});
     const next = old.next!;
-    this.parts.delete(oldId);
     const e: Entry = { def: next.def, api: next.api, ctx: next.ctx, state: "ACTIVE", active: next.active };
-    this.parts.set(next.def.id, e);
-    this.slotProvider.set(next.def.slot, next.def.id);
+    const wasPrimary = this.slotProvider.get(next.def.slot) === oldId;
+    if (oldId === next.def.id) {
+      this.parts.set(oldId, e);
+    } else {
+      const entries = [...this.parts.entries()];
+      this.parts.clear();
+      let replaced = false;
+      for (const [k, v] of entries) {
+        if (k === oldId) {
+          this.parts.set(next.def.id, e);
+          replaced = true;
+        } else {
+          this.parts.set(k, v);
+        }
+      }
+      if (!replaced) this.parts.set(next.def.id, e);
+    }
+    if (wasPrimary) this.slotProvider.set(next.def.slot, next.def.id);
+    else if (!this.slotProvider.has(next.def.slot)) this.slotProvider.set(next.def.slot, next.def.id);
     await this.reloadDependents(newDef.slot);
     return { ok: true };
   }
